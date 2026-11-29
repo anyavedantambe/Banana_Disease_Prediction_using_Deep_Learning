@@ -45,9 +45,35 @@ def _vgg16_deprocess(x):
     return np.clip((x + mean_bgr)[..., ::-1], 0, 255).astype("uint8")
 
 
+# ---------------------------------------------------------------------------
+# MobileNetV3 (Small and Large). Keras builds the rescaling INTO the network (include_preprocessing=True),
+# so the model expects raw pixels in [0, 255] and our preprocessing step must do nothing.
+# It contains BatchNormalization layers: models.unfreeze('last:N') keeps those frozen in phase 2.
+# ---------------------------------------------------------------------------
+def _mobilenetv3_builder(variant):
+    def build(img_size, weights):
+        from tensorflow import keras
+        cls = {"small": keras.applications.MobileNetV3Small, "large": keras.applications.MobileNetV3Large}[variant]
+        return cls(include_top=False, weights=weights, input_shape=(img_size, img_size, 3),
+                   include_preprocessing=True)
+    return build
+
+
+def _identity(x):
+    return x
+
+
+def _clip_to_uint8(x):
+    return np.clip(x, 0, 255).astype("uint8")
+
+
 BACKBONES = {
     "vgg16": BackboneSpec("vgg16", _vgg16_build, _vgg16_preprocess, _vgg16_deprocess,
                           default_unfreeze="block5"),
+    "mobilenetv3_small": BackboneSpec("mobilenetv3_small", _mobilenetv3_builder("small"), _identity,
+                                      _clip_to_uint8, default_unfreeze="last:30"),
+    "mobilenetv3_large": BackboneSpec("mobilenetv3_large", _mobilenetv3_builder("large"), _identity,
+                                      _clip_to_uint8, default_unfreeze="last:30"),
 }
 
 
