@@ -167,6 +167,36 @@ def class_weights(df, class_names):
 # ----------------------------------------------------------------------------
 # tf.data pipeline
 # ----------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Strong-augmentation helpers (aug_level 2). All take/return float32 images in [0, 255].
+# ----------------------------------------------------------------------------
+CROP_SCALES = {0: 1.0, 1: CROP_SCALE, 2: 1.4}  # load size = img_size * scale, then random-crop img_size
+
+
+def _gray(img):
+    return tf.tile(tf.image.rgb_to_grayscale(img), [1, 1, 3])
+
+
+def _blur(img):
+    sigma = tf.random.uniform([], 0.3, 2.0)
+    x = tf.range(-3, 4, dtype=tf.float32)
+    k1 = tf.exp(-tf.square(x) / (2.0 * tf.square(sigma)))
+    k1 = k1 / tf.reduce_sum(k1)
+    kernel = tf.tile((k1[:, None] * k1[None, :])[:, :, None, None], [1, 1, 3, 1])
+    out = tf.nn.depthwise_conv2d(img[None], kernel, strides=[1, 1, 1, 1], padding="SAME")[0]
+    return tf.ensure_shape(out, img.shape)
+
+
+def _noise(img):
+    return img + tf.random.normal(tf.shape(img), stddev=tf.random.uniform([], 2.0, 12.0))
+
+
+def _maybe(p, fn, img):
+    """Apply fn to the image with probability p."""
+    return tf.cond(tf.random.uniform([]) < p, lambda: fn(img), lambda: img)
+
+
+
 def preprocess(img, backbone="vgg16"):
     """Preprocess a float32 [0, 255] image tensor for the given backbone (see backbones.py).
     Any inference code later (new images, deployment) must apply the same function."""
@@ -174,7 +204,7 @@ def preprocess(img, backbone="vgg16"):
 
 
 def make_dataset(df, class_names, img_size=224, batch_size=32, training=False,
-                 cache=False, seed=42, backbone="vgg16"):
+                 cache=False, seed=42, backbone="vgg16", aug_level=1):
     """Build a batched dataset of (preprocessed image, integer label).
 
     class_names defines the label order AND which classes are included, so the same function
@@ -182,12 +212,16 @@ def make_dataset(df, class_names, img_size=224, batch_size=32, training=False,
         class_names=["healthy", "black_sigatoka"]  # fusarium_wilt rows are dropped here
     Evaluation datasets are NOT shuffled, so predictions line up with df's row order.
     backbone: which encoder's preprocessing to apply (see backbones.py).
+    aug_level (training only): 0 = none (plain resize), 1 = the original recipe (random crop from a
+    15% larger image, flips, brightness +-15%, contrast 0.85-1.15), 2 = stronger, for noisy data
+    (crops from a 40% larger image, brightness +-30%, contrast 0.7-1.3, saturation, hue, 10% grayscale,
+    30% blur, 30% noise). Validation/test images are never augmented.
     """
     df = df[df["label"].isin(class_names)]
     idx = {c: i for i, c in enumerate(class_names)}
     paths = df["path"].values
     labels = df["label"].map(idx).values.astype("int32")
-    load_size = int(round(img_size * CROP_SCALE)) if training else img_size
+    load_size = int(round(img_size * CROP_SCALES[aug_level])) if training else img_size
 
     def _load(path, label):
         img = tf.io.decode_image(tf.io.read_file(path), channels=3, expand_animations=False)
@@ -203,6 +237,21 @@ def make_dataset(df, class_names, img_size=224, batch_size=32, training=False,
         img = tf.image.random_contrast(img, 0.85, 1.15)
         return tf.clip_by_value(img, 0.0, 255.0), label
 
+    def _augment_strong(img, label):
+        img = tf.image.random_crop(img, [img_size, img_size, 3])
+        img = tf.image.random_flip_left_right(img)
+        img = tf.image.random_flip_up_down(img)
+        img = tf.cast(img, tf.float32)
+        x = tf.image.random_saturation(img / 255.0, 0.6, 1.4)
+        x = tf.image.random_hue(x, 0.05)
+        img = tf.clip_by_value(x, 0.0, 1.0) * 255.0
+        img = _maybe(0.1, _gray, img)
+        img = tf.image.random_brightness(img, 0.30 * 255)
+        img = tf.image.random_contrast(img, 0.7, 1.3)
+        img = _maybe(0.3, _blur, img)
+        img = _maybe(0.3, _noise, img)
+        return tf.clip_by_value(img, 0.0, 255.0), label
+
     def _to_float(img, label):
         return tf.cast(img, tf.float32), label
 
@@ -214,7 +263,11 @@ def make_dataset(df, class_names, img_size=224, batch_size=32, training=False,
         ds = ds.cache()  # caches resized uint8 images in RAM (~1.7 GB for 11k images at 224px)
         if training:
             ds = ds.shuffle(1000, seed=seed, reshuffle_each_iteration=True)
-    ds = ds.map(_augment if training else _to_float, num_parallel_calls=AUTOTUNE)
+    if not training or aug_level == 0:
+        step = _to_float
+    else:
+        step = {1: _augment, 2: _augment_strong}[aug_level]
+    ds = ds.map(step, num_parallel_calls=AUTOTUNE)
     pre = backbones.get(backbone).preprocess  # each encoder expects its own input scaling
     ds = ds.map(lambda x, y: (pre(x), y), num_parallel_calls=AUTOTUNE)
     return ds.batch(batch_size).prefetch(AUTOTUNE)

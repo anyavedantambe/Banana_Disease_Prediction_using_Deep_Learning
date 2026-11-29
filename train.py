@@ -61,6 +61,10 @@ def parse_args():
                    help="phase-2 layers: 'block5' or 'block5,block4' (VGG16 blocks), or 'last:N'. "
                         "Default depends on the backbone.")
     p.add_argument("--weights", default="imagenet", help="'imagenet' or 'none' (for offline tests)")
+    p.add_argument("--aug_level", type=int, default=1, choices=[0, 1, 2],
+                   help="training augmentation: 0 none, 1 original recipe (default), 2 stronger (noisy data)")
+    p.add_argument("--skip_test", action="store_true",
+                   help="never touch the test set (use for hyperparameter tuning runs)")
     p.add_argument("--max_per_class", type=int, default=None, help="subsample for smoke tests")
     p.add_argument("--cache", action="store_true", help="cache resized images in RAM")
     p.add_argument("--create_split", action="store_true",
@@ -121,6 +125,16 @@ def callbacks(out_dir, state, phase, patience):
     ]
 
 
+def finish(out_dir, state, args, split_counts):
+    """Write history.json and remove temporary checkpoints."""
+    hist = {ph: {k: [e[k] for e in epochs] for k in epochs[0]} if epochs else {}
+            for ph, epochs in state.d["history"].items()}
+    (out_dir / "history.json").write_text(
+        json.dumps({**hist, "args": vars(args), "split_counts": split_counts}, indent=2))
+    for f in ("last.keras", "last.tmp.keras"):  # no longer needed once the run is complete
+        (out_dir / f).unlink(missing_ok=True)
+
+
 def main():
     args = parse_args()
     if args.unfreeze is None:
@@ -166,7 +180,7 @@ def main():
 
     kw = dict(img_size=args.img_size, batch_size=args.batch_size, cache=args.cache, seed=args.seed,
               backbone=args.backbone)
-    train_ds = data.make_dataset(train_df, class_names, training=True, **kw)
+    train_ds = data.make_dataset(train_df, class_names, training=True, aug_level=args.aug_level, **kw)
     val_ds = data.make_dataset(val_df, class_names, training=False, **kw)
     test_ds = data.make_dataset(test_df, class_names, training=False, **kw)
     cw = data.class_weights(train_df, class_names)
@@ -209,6 +223,11 @@ def main():
     else:
         model = keras.models.load_model(out_dir / "model.keras")
 
+    if args.skip_test:  # tuning runs must never look at the test set
+        finish(out_dir, state, args, split_counts)
+        print("Test set NOT evaluated (--skip_test). Saved to", out_dir)
+        return
+
     # ---- evaluate on the fixed test set (closed-set classes only) ----
     logits = model.predict(test_ds, verbose=0)
     y_true = (test_df[test_df["label"].isin(class_names)]["label"]
@@ -222,11 +241,7 @@ def main():
     # ---- save everything later experiments (OOD, calibration) will need ----
     np.save(out_dir / "test_logits.npy", logits)
     (out_dir / "report.txt").write_text(report + "\n" + np.array2string(cm))
-    hist = {ph: {k: [e[k] for e in epochs] for k in epochs[0]} if epochs else {}
-            for ph, epochs in state.d["history"].items()}
-    (out_dir / "history.json").write_text(json.dumps({**hist, "args": vars(args), "split_counts": split_counts}, indent=2))
-    for f in ("last.keras", "last.tmp.keras"):  # no longer needed once the run is complete
-        (out_dir / f).unlink(missing_ok=True)
+    finish(out_dir, state, args, split_counts)
     print("Saved to", out_dir)
 
 
